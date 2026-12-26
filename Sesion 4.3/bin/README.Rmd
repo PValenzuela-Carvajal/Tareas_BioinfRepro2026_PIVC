@@ -1,0 +1,405 @@
+---
+title: "Análisis de expresión diferencial a partir de secuencias de RNA en *Sulfolobus acidocaldarius*"
+author: Pablo Valenzuela-Carvajal
+output:
+  github_document:
+    toc: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE, dpi = 150)
+
+muestras <- c("WildType_P" = "MW001_P", "WildType_B" = "MW001_B3",
+              "Mutant_P"   = "0446_P",  "Mutant_B"   = "0446_B3")
+
+# Inserta un PNG del QC por muestra, buscándolo también en subcarpetas (funcion hecha con IA)
+mostrar_qc <- function(carpeta, sufijo) {
+  archivos <- list.files(carpeta, recursive = TRUE, full.names = TRUE)
+  for (i in seq_along(muestras)) {
+    nombre <- paste0(muestras[i], sufijo)
+    ruta <- archivos[basename(archivos) == nombre]
+    cat("\n\n**", names(muestras)[i], "**\n\n", sep = "")
+    if (length(ruta) > 0) {
+      cat("![](<", ruta[1], ">)\n\n", sep = "")
+    } else {
+      cat("*Figura no encontrada: ", nombre, " en ", carpeta, "*\n\n", sep = "")
+    }
+  }
+}
+```
+
+# Introducción
+
+*Sulfolobus acidocaldarius* es una arquea termoacidófila capaz de crecer en forma de células libres (estado planctónico) o formando biopelículas, comunidades adheridas a una superficie. El paso de un estilo de vida a otro implica cambios en la expresión génica.
+
+En este trabajo se analizan cuatro librerías de RNA-seq. En ellas se compara una cepa silvestre (MW001) con una mutante *knockdown* (0446) del gen *Lrs14-like*, involucrado en la formación de biopelículas, cada una cultivada en ambas condiciones.
+
+**Tabla 1.** Muestras analizadas, con su librería, genotipo y medio de cultivo.
+
+| Muestra    | Librería | Genotipo  | Medio de cultivo |
+|:-----------|:---------|:----------|:-----------------|
+| WildType_P | MW001_P  | Silvestre | Planctónico      |
+| WildType_B | MW001_B3 | Silvestre | Biopelícula      |
+| Mutant_P   | 0446_P   | Mutante   | Planctónico      |
+| Mutant_B   | 0446_B3  | Mutante   | Biopelícula      |
+
+El objetivo es identificar genes diferencialmente expresados según el medio de cultivo y según el genotipo. Como el organismo cuenta con un genoma de referencia, no se requiere ensamble *de novo*.
+
+# Métodos
+
+El flujo de trabajo fue: control de calidad, filtrado, alineamiento, conteo de lecturas por gen y análisis de expresión diferencial. Los pasos previos al conteo se describen a partir del tutorial y de los reportes generados, y sus códigos no se ejecutan en este documento.
+
+## Control de calidad
+
+Se usó `IlluQC_PRLL.pl` de NGS QC Toolkit v2.3.3, solo para obtener estadísticas de las lecturas originales.
+
+```{bash, eval=FALSE}
+illuqc -se "$RAW/MW001_P.fastq" 5 A -onlystat -t 2 -o "$QC/wild_planctonic" -c 10 &
+illuqc -se "$RAW/MW001_B3.fastq" 5 A -onlystat -t 2 -o "$QC/wild_biofilm" -c 10 &
+illuqc -se "$RAW/0446_P.fastq" 5 A -onlystat -t 2 -o "$QC/mut_planctonic" -c 10 &
+illuqc -se "$RAW/0446_B3.fastq" 5 A -onlystat -t 2 -o "$QC/mut_biofilm" -c 10 &
+```
+
+## Filtrado de secuencias
+
+Se conservaron las lecturas con calidad PHRED ≥ 20 en al menos el 80% de su longitud.
+
+```{bash, eval=FALSE}
+illuqc -se "$RAW/MW001_P.fastq" 5 A -l 80 -s 20 -t 2 -o "$FIL/wild_planctonic" -c 1 &
+illuqc -se "$RAW/MW001_B3.fastq" 5 A -l 80 -s 20 -t 2 -o "$FIL/wild_biofilm" -c 1 &
+illuqc -se "$RAW/0446_P.fastq" 5 A -l 80 -s 20 -t 2 -o "$FIL/mut_planctonic" -c 1 &
+illuqc -se "$RAW/0446_B3.fastq" 5 A -l 80 -s 20 -t 2 -o "$FIL/mut_biofilm" -c 1 &
+```
+
+**Tabla 2.** Argumentos de `illuqc` usados en el control de calidad y filtrado.
+
+| Argumento   | Significado                                                |
+|:------------|:-----------------------------------------------------------|
+| `-se`       | Datos *single-end*                                         |
+| `5`         | Biblioteca de adaptadores/partidores                       |
+| `A`         | Detección automática de la codificación de calidad FASTQ (33 o 64)  |
+| `-l 80`     | Porcentaje mínimo de la lectura que debe ser de alta calidad |
+| `-s 20`     | Puntaje PHRED mínimo (1% de probabilidad de error)         |
+| `-t 2`      | Estadísticas en formato tabulado                           |
+| `-o`        | Carpeta de salida                                          |
+| `-c`        | Número de CPUs                                             |
+
+## Alineamiento
+
+Las lecturas filtradas se alinearon contra el genoma de *S. acidocaldarius* con `bwa mem`.
+
+```{bash, eval=FALSE}
+bwa mem "$REF/genome.fasta" -t 1 "$FIL/wild_planctonic/MW001_P.fastq_filtered" > "$ALN/MW001_P_aligned.sam" &
+bwa mem "$REF/genome.fasta" -t 1 "$FIL/wild_biofilm/MW001_B3.fastq_filtered" > "$ALN/MW001_B3_aligned.sam" &
+bwa mem "$REF/genome.fasta" -t 1 "$FIL/mut_planctonic/0446_P.fastq_filtered" > "$ALN/0446_P_aligned.sam" &
+bwa mem "$REF/genome.fasta" -t 10 "$FIL/mut_biofilm/0446_B3.fastq_filtered" > "$ALN/0446_B3_aligned.sam" &
+```
+
+## Estimación de abundancia
+
+Las lecturas asignadas a cada gen de la anotación GFF3 se contaron con `HTSeq-count`.
+
+```{bash, eval=FALSE}
+python -m HTSeq.scripts.count -t Gene -i GenID "$ALN/MW001_P_aligned.sam" "$ANN/saci.gff3" > "$CNT/MW001_P.count" &
+python -m HTSeq.scripts.count -t Gene -i GenID "$ALN/MW001_B3_aligned.sam" "$ANN/saci.gff3" > "$CNT/MW001_B3.count" &
+python -m HTSeq.scripts.count -t Gene -i GenID "$ALN/0446_P_aligned.sam" "$ANN/saci.gff3" > "$CNT/0446_P.count" &
+python -m HTSeq.scripts.count -t Gene -i GenID "$ALN/0446_B3_aligned.sam" "$ANN/saci.gff3" > "$CNT/0446_B3.count" &
+```
+
+## Análisis de expresión diferencial
+
+Se utilizó el paquete `edgeR`, que modela los conteos con una distribución binomial negativa.
+
+### Directorios y librerías
+
+```{r directorios}
+input_dir        <- file.path("data", "count")
+output_table     <- file.path("results", "diff_expr", "tables")
+
+#Verificar si existe:
+
+if(!file.exists(input_dir)){
+  stop("Data directory doesn't exist: ", input_dir)
+}
+if(!file.exists(output_table)){
+  dir.create(output_table, mode = "0755", recursive=T)
+}
+
+library(edgeR)
+```
+
+### Carga y filtrado de los conteos
+
+Se eliminaron las filas resumen de HTSeq y se conservaron los genes con más de 1 conteo por millón (CPM) en al menos tres de las cuatro librerías.
+
+```{r carga}
+##Cargamos los datos:
+
+wild_p <- read.delim(file=file.path(input_dir, "MW001_P.count"), sep="\t", header = F, check=F); colnames(wild_p) <- c("Gen_ID", "Count")
+wild_b <- read.delim(file=file.path(input_dir, "MW001_B3.count"), sep="\t", header = F, check=F); colnames(wild_b) <- c("Gen_ID", "Count")
+mut_p <- read.delim(file=file.path(input_dir, "0446_P.count"), sep="\t", header = F, check=F); colnames(mut_p) <- c("Gen_ID", "Count")
+mut_b <- read.delim(file=file.path(input_dir, "0446_B3.count"), sep="\t", header = F, check=F); colnames(mut_b) <- c("Gen_ID", "Count")
+
+# Juntamos los datos
+
+rawcounts <- data.frame(wild_p$Gen_ID, WildType_P = wild_p$Count, WildType_B = wild_b$Count, Mutant_P = mut_p$Count, Mutant_B = mut_b$Count, row.names = 1)
+rpkm <- cpm(rawcounts)
+
+to_remove <- rownames(rawcounts) %in% c("__no_feature","__ambiguous","__too_low_aQual","__not_aligned","__alignment_not_unique")
+keep <- rowSums(rpkm > 1) >= 3 & !to_remove
+rawcounts <- rawcounts[keep,]
+```
+
+### Comparación por medio de cultivo
+
+```{r cultivo}
+##Agrupar por medio de cultivo
+group_culture <- c("planctonic","biofilm","planctonic","biofilm")
+
+#Crear un objeto del tipo DGE
+dge_culture <- DGEList(counts = rawcounts, group = group_culture)
+
+#Normalización
+dge_culture <- calcNormFactors(dge_culture)
+
+#Estimar dos valores de dispersión
+dge_culture <- estimateCommonDisp(dge_culture)
+dge_culture <- estimateTagwiseDisp(dge_culture)
+
+# Test exactos
+de_culture <- exactTest(dge_culture, pair = c("planctonic","biofilm"))
+
+#Tabla resumen
+results_culture <- topTags(de_culture, n = nrow(dge_culture))
+results_culture <- results_culture$table
+
+##Obtener ID de genes diferencialmente expresados
+ids_culture <- rownames(results_culture[results_culture$FDR < 0.1,])
+```
+
+### Comparación por genotipo
+
+Para esta comparación se excluyeron los genes diferencialmente expresados por medio de cultivo.
+
+```{r genotipo}
+# Crear un set de conteos que no considere los genes diferencialmente expresados por Medio de Cultivo.
+
+rawcounts_genotype <- rawcounts[!rownames(rawcounts) %in% ids_culture,]
+group_genotype <- c("wildtype","wildtype","mutant","mutant")
+dge_genotype <- DGEList(counts = rawcounts_genotype, group = group_genotype)
+dge_genotype <- calcNormFactors(dge_genotype)
+dge_genotype <- estimateCommonDisp(dge_genotype)
+dge_genotype <- estimateTagwiseDisp(dge_genotype)
+de_genotype <- exactTest(dge_genotype, pair = c("wildtype","mutant"))
+results_genotype <- topTags(de_genotype, n = nrow(de_genotype))
+results_genotype <- results_genotype$table
+ids_genotype <- rownames(results_genotype[results_genotype$FDR < 0.1,])
+```
+
+### Pseudoconteos y tablas de salida
+
+```{r pseudoconteos}
+## Generar resultados
+
+de_genes_culture  <- rownames(rawcounts) %in% ids_culture
+de_genes_genotype <- rownames(rawcounts) %in% ids_genotype
+
+# Obtener pseudiconteos
+
+pseudocounts <- data.frame(rownames(rawcounts), WildType_P = log10(dge_culture$pseudo.counts[,1]), WildType_B = log10(dge_culture$pseudo.counts[,2]), Mutant_P =  log10(dge_culture$pseudo.counts[,3]), Mutant_B = log10(dge_culture$pseudo.counts[,4]), DE_C = de_genes_culture, DE_G = de_genes_genotype, row.names = 1)
+
+#Medio de Cultivo
+write.table(x=results_culture, file=file.path(output_table, "table_de_genes_culture.csv"), quote=F, sep="\t", dec=".", row.names=T, col.names=T)
+#Genotipo
+write.table(x=results_genotype, file=file.path(output_table, "table_de_genes_genotype.csv"), quote=F, sep="\t", dec=".", row.names=T, col.names=T)
+```
+
+# Resultados y discusión
+
+## Calidad de las lecturas originales
+
+Todas las lecturas tienen un largo de 94 pb, Las estadísticas descriptivas sobre la secuenciación provienen de los reportes de NGS QC Toolkit y se detallan a continuación.
+
+**Tabla 3.** Estadísticas de las lecturas originales por muestra. HQ: alta calidad.
+
+```{r tabla-qc, echo=FALSE}
+qc <- data.frame(
+  Muestra = names(muestras),
+  Lecturas = c(22451001, 24986943, 24466353, 25351990),
+  HQ_70 = c(95.26, 95.11, 95.39, 95.32),
+  Bases_HQ_antes = c(95.00, 94.88, 95.13, 95.06),
+  Filtradas = c(20829923, 23119750, 22736587, 23541245),
+  Bases_HQ_despues = c(97.73, 97.70, 97.80, 97.76)
+)
+qc$Retenidas <- round(100 * qc$Filtradas / qc$Lecturas, 2)
+
+knitr::kable(qc[, c("Muestra", "Lecturas", "HQ_70", "Bases_HQ_antes")],
+  col.names = c("Muestra", "Lecturas totales", "% lecturas HQ (criterio 70%)",
+                "% bases HQ"),
+  format.args = list(big.mark = ".", decimal.mark = ","))
+```
+
+Las cuatro librerías tienen una calidad alta y muy similar ya que cerca del 95% de las bases supera el umbral, y solo un 0,7% de las lecturas contiene bases ambiguas. Esto indica que no hay una muestra secuenciada que fuese deficiente y que pueda provocar un posible sesgo las comparaciones ni que perderemos muchas lecturas durante el filtrado.
+
+### Calidad promedio por posición
+
+Este gráfico permite ver si la calidad cae sistematicamente en alguna zona de la lectura, por ejemplo hacia el final de la lectura (común en este tipo de secuenciación), lo que justificaría recortarla.
+
+```{r qc-calidad, echo=FALSE, results='asis'}
+mostrar_qc(file.path("data", "filtered"), ".fastq_avgQual.png")
+```
+
+**Figura 1.** Calidad PHRED promedio por posición de la lectura en cada muestra, después del filtrado.
+
+### Distribución de calidad de las lecturas
+
+Los histogramas muestran el número de lecturas según su calidad PHRED promedio, esto es para tener una visión general de la calidad de secuenciación y el filtrado posterior.
+
+```{r qc-distribucion, echo=FALSE, results='asis'}
+mostrar_qc(file.path("data", "filtered"), ".fastq_qualDistribution.png")
+```
+
+**Figura 2.** Distribución de la calidad PHRED promedio de las lecturas en cada muestra, después del filtrado.
+
+## Efecto del filtrado
+
+**Tabla 4.** Lecturas conservadas y porcentaje de bases de alta calidad (HQ) antes y después del filtrado.
+
+```{r tabla-filtro, echo=FALSE}
+knitr::kable(qc[, c("Muestra", "Filtradas", "Retenidas", "Bases_HQ_antes", "Bases_HQ_despues")],
+  col.names = c("Muestra", "Lecturas filtradas", "% retenido",
+                "% bases HQ antes", "% bases HQ después"),
+  format.args = list(big.mark = ".", decimal.mark = ","))
+```
+
+El criterio de PHRED ≥ 20 en el 80% de la lectura fue una elección adecuada, ya que retuvo entre 92,5% y 92,9% de las lecturas, aumentó las bases de alta calidad de aproximadamente 95% a 97,7% y redujo las bases ambiguas de 0,08% a 0,02%. Respecto del criterio de 70%, se pierden solo unos 2,4 puntos porcentuales más de lecturas. Dado que la calidad inicial ya era alta, se mantuvo este filtro, considerar la opción de un criterio más estricto descartaría más datos con un margen de mejora relativamente pequeño.
+
+## Asignación de lecturas y filtrado de genes
+
+La siguiente tabla muestra las lecturas que HTSeq no asignó a ningún gen.
+
+**Tabla 5.** Lecturas no asignadas a ningún gen por HTSeq-count, según categoría y muestra.
+
+```{r resumen-htseq, echo=FALSE}
+htseq <- grepl("^__", wild_p$Gen_ID)
+knitr::kable(data.frame(Categoria = wild_p$Gen_ID[htseq],
+                        WildType_P = wild_p$Count[htseq], WildType_B = wild_b$Count[htseq],
+                        Mutant_P = mut_p$Count[htseq], Mutant_B = mut_b$Count[htseq]))
+```
+
+De 2222 genes anotados, 993 superaron el filtro de expresión. Los conteos asignados a estos genes y los factores de normalización son:
+
+**Tabla 6.** Conteos asignados a los genes que superaron el filtro de expresión y factores de normalización TMM.
+
+```{r librerias, echo=FALSE}
+knitr::kable(data.frame(Muestra = colnames(rawcounts),
+                        Conteos = colSums(rawcounts),
+                        Factor_TMM = dge_culture$samples$norm.factors),
+             row.names = FALSE)
+```
+
+## Genes diferencialmente expresados
+
+Con un FDR < 0,1 se obtuvieron:
+
+**Tabla 7.** Número de genes evaluados y diferencialmente expresados (FDR < 0,1) en cada comparación.
+
+```{r resumen-de, echo=FALSE}
+resumen <- data.frame(
+  Comparacion = c("Medio de cultivo (biopelícula vs. planctónico)",
+                  "Genotipo (mutante vs. silvestre)"),
+  Evaluados = c(nrow(results_culture), nrow(results_genotype)),
+  Diferenciales = c(length(ids_culture), length(ids_genotype)),
+  logFC_positivo = c(sum(results_culture$FDR < 0.1 & results_culture$logFC > 0),
+                     sum(results_genotype$FDR < 0.1 & results_genotype$logFC > 0)),
+  logFC_negativo = c(sum(results_culture$FDR < 0.1 & results_culture$logFC < 0),
+                     sum(results_genotype$FDR < 0.1 & results_genotype$logFC < 0))
+)
+knitr::kable(resumen)
+```
+
+Un logFC positivo indica mayor expresión en biopelícula (primera comparación) o en la mutante (segunda comparación).
+
+### Diez genes con menor valor P según medio de cultivo
+
+**Tabla 8.** Diez genes con menor valor P en la comparación biopelícula vs. planctónico. logFC: log2 del cambio de expresión; logCPM: log2 de la expresión media en conteos por millón.
+
+```{r top-cultivo, echo=FALSE}
+knitr::kable(format(head(results_culture, 10), digits = 3))
+```
+
+### Diez genes con menor valor P según genotipo
+
+**Tabla 9.** Diez genes con menor valor P en la comparación mutante vs. silvestre. Columnas como en la Tabla 8.
+
+```{r top-genotipo, echo=FALSE}
+knitr::kable(format(head(results_genotype, 10), digits = 3))
+```
+
+## Comparación de pseudoconteos
+
+En rojo se muestran los genes diferencialmente expresados. La línea negra es la regresión lineal y los ejes correponden a log10.
+
+### Medio de cultivo
+
+```{r plot-cultivo, fig.width=8, fig.height=4}
+#Medio de Cultivo
+par(mfrow = c(1,2))
+plot(pseudocounts$WildType_P, pseudocounts$WildType_B, col = ifelse(pseudocounts$DE_C, "red", "blue"), main = "Wild Type", xlab = "Planctonic", ylab = "Biofilm", cex.main = 1.3, cex.lab = 1.3, cex.axis = 1.2, las = 01)
+abline(lsfit(pseudocounts$WildType_P, pseudocounts$WildType_B), col = "black")
+plot(pseudocounts$Mutant_P, pseudocounts$Mutant_B, col = ifelse(pseudocounts$DE_C, "red", "blue"), main = "Mutant", xlab = "Planctonic", ylab =  "Biofilm", cex.main = 1.3, cex.lab = 1.3, cex.axis = 1.2, las = 01)
+abline(lsfit(pseudocounts$Mutant_P, pseudocounts$Mutant_B), col = "black")
+```
+
+**Figura 3.** Pseudoconteos (log10) en biopelícula frente a planctónico, en la cepa silvestre (izquierda) y la mutante (derecha). Cada punto es un gen; en rojo, los diferencialmente expresados según medio de cultivo (FDR < 0,1). La línea negra es la regresión lineal.
+
+### Genotipo
+
+```{r plot-genotipo, fig.width=8, fig.height=4}
+#Genotipo
+par(mfrow = c(1,2))
+plot(pseudocounts$WildType_P, pseudocounts$Mutant_P, col = ifelse(pseudocounts$DE_G, "red", "blue"), main = "Planctonic", xlab = "Wild Type", ylab = "Mutant", cex.main = 1.3, cex.lab = 1.3, cex.axis = 1.2, las = 01)
+abline(lsfit(pseudocounts$WildType_P, pseudocounts$Mutant_P), col = "black")
+plot(pseudocounts$WildType_B, pseudocounts$Mutant_B, col = ifelse(pseudocounts$DE_G, "red", "blue"), main = "Biofilm", xlab = "Wild Type", ylab = "Mutant", cex.main = 1.3, cex.lab = 1.3, cex.axis = 1.2, las = 01)
+abline(lsfit(pseudocounts$WildType_B, pseudocounts$Mutant_B), col = "black")
+```
+
+**Figura 4.** Pseudoconteos (log10) en la mutante frente a la silvestre, en cultivo planctónico (izquierda) y biopelícula (derecha). Cada punto es un gen; en rojo, el diferencialmente expresado según genotipo (FDR < 0,1). La línea negra es la regresión lineal.
+
+En estos gráficos, los genes cercanos a la línea tienen niveles de expresión consistentes entre las dos condiciones comparadas. Los genes alejados de ella son los que más cambian. La comparación por genotipo marca como no diferenciales a los genes excluidos por responder al medio de cultivo.
+
+## Distribución de valores P y FDR
+
+```{r plot-histogramas, fig.width=8, fig.height=4}
+#Graficar un histograma de Valores P.
+par(mfrow = c(1,2))
+hist(x = results_culture$PValue, col = "skyblue", border = "blue", main = "Culture", xlab = "P-value", ylab = "Frequency", cex.main = 1.3, cex.lab = 1.3, cex.axis = 1.2)
+hist(x = results_genotype$PValue, col = "skyblue", border = "blue", main = "Genotype", xlab = "P-value", ylab = "Frequency", cex.main = 1.3, cex.lab = 1.3, cex.axis = 1.2)
+```
+
+**Figura 5.** Distribución de los valores P en las comparaciones por medio de cultivo (izquierda) y por genotipo (derecha).
+
+La proporción de genes con P < 0,05 es 24.8% para medio de cultivo y 4.8% para genotipo. Si no hubiera diferencias y la prueba estuviera bien calibrada, se esperaría una distribución aproximadamente uniforme, con cerca de 5%, por otra parte, una acumulación cerca de cero sugiere que existen genes con cambios reales. 
+
+
+```{r plot-fdr, fig.width=8, fig.height=4}
+#Graficar Valores P vs FDR.
+par(mfrow = c(1,2))
+plot(results_culture$PValue, results_culture$FDR, col = "blue", main = "Culture", xlab = "P-value", ylab = "FDR", cex.main = 1.3, cex.lab = 1.3, cex.axis = 1.2, las = 01)
+plot(results_genotype$PValue, results_genotype$FDR, col = "blue", main = "Genotype", xlab = "P-value", ylab = "FDR", cex.main = 1.3, cex.lab = 1.3, cex.axis = 1.2, las = 01)
+```
+
+**Figura 6.** Relación entre el valor P y el FDR en las comparaciones por medio de cultivo (izquierda) y por genotipo (derecha). Cada punto es un gen.
+
+
+## Discusión
+
+- **No hay réplicas biológicas.** En cada comparación, las dos muestras tratadas como réplicas difieren en el otro factor. La variación de ese factor se suma a la dispersión y reduce el poder estadístico.
+- **La interacción no se evalúa.** El diseño no permite probar si el efecto de la biopelícula depende del genotipo.
+- **La comparación por genotipo está condicionada.** Los genes que responden al medio de cultivo no se evalúan, aunque también podrían depender de *Lrs14-like*.
+
+# Conclusiones
+
+- Las cuatro muestras presentaron una calidad alta y homogénea. El filtro de PHRED ≥ 20 en el 80% de la lectura mejoró la calidad y retuvo más del 92% de las lecturas.
+- Se identificaron 163 genes diferencialmente expresados según el medio de cultivo y 1 según el genotipo (FDR < 0,1).
+- Estos genes son candidatos a participar en la formación de biopelículas o a depender de *Lrs14-like*, sin embargo, dado el nulo numero de replicas, se consideran los resultados como exploratorios, para confirmarlos se requieren réplicas biológicas, un modelo con ambos factores y su interacción, y validación experimental, por ejemplo mediante RT-qPCR.
